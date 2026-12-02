@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# netconfd - Network Config Backup Daemon
+# netconfd - Network Config Backup CLI + Daemon
 # Backup running-config from Cisco, Juniper, Aruba, Huawei, MikroTik, Fortinet.
-# Run once, or continuously as a daemon (systemd / start).
-# Passwords inside the backup are sanitized before the file is written (SANITIZE_PASSWORDS=true).
+# netconfd is the CLI. "netconfd run" runs one backup cycle.
+# Passwords inside backup output are masked before the file is saved (SANITIZE_PASSWORDS=true).
 #
 # Usage:
-#   netconfd run              # 1x backup, then exit
-#   netconfd daemon           # loop forever in foreground (for systemd)
-#   netconfd start            # daemon in background (nohup)
-#   netconfd stop             # stop daemon
-#   netconfd restart          # stop + start
-#   netconfd status           # check if daemon is running
-#   netconfd --dry-run        # check inventory + port only
-#   netconfd --sanitize-file <file>  # test sanitize without SSH
+#   netconfd run               # run one backup cycle, then exit
+#   netconfd daemon            # loop forever in foreground (for systemd)
+#   netconfd start             # daemon in background (nohup)
+#   netconfd stop              # stop daemon
+#   netconfd restart           # stop + start
+#   netconfd status            # daemon status (5 lines)
+#   netconfd help              # show this help
+#   netconfd inventory         # list devices in inventory.csv
+#   netconfd inventory custom.csv  # list devices in another inventory file
+#   netconfd run custom.csv   # run one backup using another inventory file
 
 set -o pipefail
 
@@ -40,7 +42,7 @@ if [[ -f "$SCRIPT_DIR/.env" ]]; then
   source "$SCRIPT_DIR/.env"
   set +a
 else
-  echo "[WARN] .env not found in $SCRIPT_DIR - using env / defaults. Copy $SCRIPT_DIR/.env.example to $SCRIPT_DIR/.env"
+  echo "[WARN] .env not found in $SCRIPT_DIR - using env / defaults. Copy .env.example to .env"
 fi
 
 # --- Config (overridable via .env) ---
@@ -58,8 +60,6 @@ BACKUP_INTERVAL="${BACKUP_INTERVAL:-86400}"
 RETENTION_DAYS="${RETENTION_DAYS:-30}"
 SANITIZE_PASSWORDS="${SANITIZE_PASSWORDS:-true}"
 SANITIZE_MODE="${SANITIZE_MODE:-mask}"
-DRY_RUN=false
-NO_SANITIZE=false
 
 # LOG_FILE is set per-run inside do_backup()
 LOG_FILE=""
@@ -93,28 +93,32 @@ log_info()    { _log "" "INFO" "$*"; }
 
 usage() {
   cat <<EOF
-netconfd - Network Config Backup Daemon
+netconfd - Network Config Backup CLI + Daemon
 
 Usage:
-  netconfd [command] [options]
+  netconfd <command> [inventory-file]
 
-Commands:
-  run                  Backup once, then exit (default if no command)
+Commands (only these 8):
+  run                  Run one backup cycle, then exit
   daemon               Loop backup forever in foreground (for systemd)
   start                Start daemon in background (nohup)
   stop                 Stop daemon
   restart              Stop + start
-  status               Check daemon status
-  --dry-run            Check inventory + SSH reachability only, no backup
-  --sanitize-file FILE Test sanitize on 1 file without SSH
-  --no-sanitize        1x run without sanitize (raw config, passwords visible)
-  --help               Show this help
+  status               Show daemon status (Daemon / Interval / Log / PID file / Systemd)
+  help                 Show this help
+  inventory            List devices in inventory.csv
+
+Inventory file argument:
+  run / inventory accept an optional inventory file.
+  It replaces the old --inventory flag.
+  Default comes from INVENTORY_FILE in .env (default: inventory.csv).
+  daemon takes no arguments - it always uses INVENTORY_FILE from .env.
 
 .env variables:
   SSH_USER, SSH_PASS, SSH_PORT, SSH_KEY_FILE, SSH_TIMEOUT, MAX_RETRIES
   INVENTORY_FILE, BACKUP_DIR, LOG_DIR, PID_FILE
-  BACKUP_INTERVAL (detik, default 86400 = 24 jam)
-  RETENTION_DAYS (default 30, 0 = tidak hapus backup lama)
+  BACKUP_INTERVAL (seconds, default 86400 = 24h)
+  RETENTION_DAYS (default 30, 0 = keep all old backups)
   SANITIZE_PASSWORDS (true/false), SANITIZE_MODE (mask/remove)
 
 Inventory CSV format (header required):
@@ -128,9 +132,12 @@ Supported type (case-insensitive):
 
 Examples:
   netconfd run
+  netconfd run custom.csv
+  netconfd inventory
+  netconfd inventory custom.csv
   netconfd start && netconfd status
+  netconfd restart
   BACKUP_INTERVAL=3600 netconfd daemon
-  netconfd --sanitize-file backups/20261202_143000/cisco-r1_192.168.1.1.cfg
 EOF
 }
 
@@ -163,8 +170,8 @@ get_command() {
   esac
 }
 
-# --- Sanitize: mask password/secret inside backup file ---
-# mode: mask (default) = value replaced with ***REDACTED***, config structure stays readable
+# --- Sanitize: mask secrets inside a backup file ---
+# mode: mask (default) = value replaced with ***REDACTED***, line kept (config stays readable)
 #       remove        = lines containing a secret are deleted entirely
 sanitize_file() {
   local file="$1"
@@ -172,8 +179,8 @@ sanitize_file() {
   [[ ! -f "$file" ]] && return 1
 
   if [[ "$mode" == "remove" ]]; then
-    # Delete lines containing a secret. Patterns are intentionally specific so
-    # normal config lines are not deleted.
+    # Delete lines containing a secret. Patterns are intentionally specific
+    # so normal config lines are not deleted.
     local tmp
     tmp="$(mktemp)"
     grep -v -i -E \
@@ -194,8 +201,8 @@ sanitize_file() {
       -e 'set[[:space:]]+(password|passwd|private-key|psksecret|community)' \
       -e 'BEGIN (PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)' \
       "$file" > "$tmp" || true
-    # PEM: in remove mode, the BEGIN line was already removed above,
-    # but the base64 content in the middle is still there. Also remove base64 lines between
+    # In remove mode, the BEGIN line above is already gone, but the base64
+    # body in the middle is still there. Remove base64 lines between
     # BEGIN/END with perl.
     perl -0777 -i -pe 's/-----BEGIN (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)-----.*?-----END (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)-----//gs' "$tmp"
     mv "$tmp" "$file"
@@ -365,19 +372,6 @@ do_backup() {
     outfile="$RUN_DIR/${hostname}_${ip}.cfg"
     log_running "[$hostname] $ip ($vendor) -> $outfile | cmd: $cmd"
 
-    if [[ "$DRY_RUN" == true ]]; then
-      if timeout 5 bash -c "cat < /dev/null > /dev/tcp/$ip/$dev_port" 2>/dev/null; then
-        log_success "[$hostname] DRY-RUN OK - port $dev_port reachable"
-        OK=$((OK+1))
-        echo "$hostname,$ip,$vendor,DRY-RUN-OK,,0," >> "$SUMMARY_FILE"
-      else
-        log_fail "[$hostname] DRY-RUN FAIL - port $dev_port not reachable"
-        FAIL=$((FAIL+1))
-        echo "$hostname,$ip,$vendor,FAIL,,0,port-unreachable" >> "$SUMMARY_FILE"
-      fi
-      continue
-    fi
-
     local attempt=0 success=false err_msg="" rc=0
     while [[ $attempt -le $MAX_RETRIES ]]; do
       if [[ $attempt -gt 0 ]]; then
@@ -407,8 +401,8 @@ do_backup() {
     done
 
     if [[ "$success" == true ]]; then
-      # Sanitize BEFORE file is considered done — saved file is already clean
-      if [[ "$SANITIZE_PASSWORDS" == "true" && "$NO_SANITIZE" != true ]]; then
+      # Sanitize BEFORE the file is considered done - saved file is already clean
+      if [[ "$SANITIZE_PASSWORDS" == "true" ]]; then
         sanitize_file "$outfile" "$SANITIZE_MODE"
         log_info "[$hostname] Sanitized (mode=$SANITIZE_MODE)"
       fi
@@ -440,7 +434,7 @@ do_backup() {
 
   cleanup_old_backups
 
-  # Reset LOG_FILE so the next daemon log does not stick to the old run
+  # Reset LOG_FILE so the next daemon run does not stick to the old run
   LOG_FILE=""
 
   if [[ $FAIL -gt 0 ]]; then
@@ -487,7 +481,7 @@ start_daemon() {
   # nohup + redirect so it keeps running after the terminal is closed
   nohup "$SCRIPT_DIR/netconfd" daemon >> "$LOG_DIR/netconfd.log" 2>&1 &
   local new_pid=$!
-  # daemon_loop will overwrite PID_FILE with its own PID, wait a moment
+  # daemon_loop overwrites PID_FILE with its own PID, wait a moment
   sleep 1
   if is_running; then
     log_success "netconfd started (PID $(cat "$PID_FILE")) - log: $LOG_DIR/netconfd.log"
@@ -521,71 +515,193 @@ stop_daemon() {
 }
 
 status_daemon() {
+  local log_path pid_path systemd_state
+  # Absolute paths for display (SCRIPT_DIR is /opt/netconfd when installed)
+  if [[ "$LOG_DIR" = /* ]]; then
+    log_path="$LOG_DIR/netconfd.log"
+  else
+    log_path="$SCRIPT_DIR/$LOG_DIR/netconfd.log"
+  fi
+  if [[ "$PID_FILE" = /* ]]; then
+    pid_path="$PID_FILE"
+  else
+    pid_path="$SCRIPT_DIR/$PID_FILE"
+  fi
+  # Systemd state (use --quiet to avoid double output: is-active prints
+  # "inactive" AND exits non-zero, so "|| echo" would duplicate it)
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet netconfd 2>/dev/null; then
+      systemd_state="active"
+    else
+      systemd_state="inactive"
+    fi
+  else
+    systemd_state="unknown"
+  fi
   if is_running; then
-    log_success "netconfd is RUNNING (PID $(cat "$PID_FILE"))"
-    log_info "Log: $LOG_DIR/netconfd.log"
-    log_info "Interval: ${BACKUP_INTERVAL}s | Inventory: $INVENTORY_FILE"
+    echo "Daemon: RUNNING (PID $(cat "$PID_FILE"))"
+    echo "Interval: ${BACKUP_INTERVAL}s"
+    echo "Log: $log_path"
+    echo "PID file: $pid_path"
+    echo "Systemd: $systemd_state"
     return 0
   else
-    log_info "netconfd is STOPPED"
+    echo "Daemon: STOPPED"
+    echo "Interval: ${BACKUP_INTERVAL}s"
+    echo "Log: $log_path"
+    echo "PID file: $pid_path"
+    echo "Systemd: $systemd_state"
     return 1
   fi
 }
 
-# --- Parse args ---
-COMMAND="run"
-SANITIZE_FILE=""
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    run|once) COMMAND="run"; shift ;;
-    daemon|foreground) COMMAND="daemon"; shift ;;
-    start) COMMAND="start"; shift ;;
-    stop) COMMAND="stop"; shift ;;
-    restart) COMMAND="restart"; shift ;;
-    status) COMMAND="status"; shift ;;
-    --dry-run) DRY_RUN=true; shift ;;
-    --no-sanitize) NO_SANITIZE=true; shift ;;
-    --sanitize-file) SANITIZE_FILE="$2"; shift 2 ;;
-    --inventory) INVENTORY_FILE="$2"; shift 2 ;;
-    --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
-    --interval) BACKUP_INTERVAL="$2"; shift 2 ;;
-    --help|-h) usage; exit 0 ;;
-    *) log_fail "Unknown option: $1"; usage; exit 1 ;;
-  esac
-done
-
-# --sanitize-file: standalone mode, without SSH
-if [[ -n "$SANITIZE_FILE" ]]; then
-  if [[ ! -f "$SANITIZE_FILE" ]]; then
-    log_fail "File not found: $SANITIZE_FILE"
-    exit 1
+# --- Inventory: list devices ---
+# Replaces the old --inventory flag.
+#   netconfd inventory            -> list INVENTORY_FILE from .env (default inventory.csv)
+#   netconfd inventory custom.csv -> list another file (not saved, for this call only)
+show_inventory() {
+  local file="${1:-$INVENTORY_FILE}"
+  if [[ ! -f "$file" ]]; then
+    log_fail "Inventory file not found: $file"
+    return 1
   fi
-  sanitize_file "$SANITIZE_FILE" "$SANITIZE_MODE"
-  log_success "Sanitized: $SANITIZE_FILE (mode=$SANITIZE_MODE)"
+  echo "Inventory: $file"
+  echo "--------------------------------------------------"
+  printf "%-20s %-16s %-12s %-6s\n" "hostname" "ip" "type" "port"
+  echo "--------------------------------------------------"
+  local hostname ip type port_extra total=0
+  while IFS=, read -r hostname ip type port_extra || [[ -n "$hostname" ]]; do
+    hostname="$(echo "$hostname" | xargs 2>/dev/null || echo "$hostname")"
+    ip="$(echo "$ip" | xargs 2>/dev/null || echo "$ip")"
+    type="$(echo "$type" | xargs 2>/dev/null || echo "$type")"
+    port_extra="$(echo "$port_extra" | xargs 2>/dev/null || echo "$port_extra")"
+    if [[ -z "$hostname" || "$hostname" == "hostname" || "$hostname" == \#* ]]; then
+      continue
+    fi
+    if [[ -z "$port_extra" ]]; then
+      port_extra="-"
+    fi
+    printf "%-20s %-16s %-12s %-6s\n" "$hostname" "$ip" "$type" "$port_extra"
+    total=$((total+1))
+  done < "$file"
+  echo "--------------------------------------------------"
+  log_info "Total: $total device(s)"
+}
+
+# --- CLI: netconfd is the CLI app ---
+# Only 8 commands: run, daemon, start, stop, status, help, restart, inventory
+# Bare "netconfd" (no command) shows help, it does NOT run a backup.
+# Use "netconfd run" to run the app.
+if [[ $# -eq 0 ]]; then
+  usage
   exit 0
 fi
 
+COMMAND="$1"
+shift
+
 case "$COMMAND" in
+  help)
+    if [[ $# -gt 0 ]]; then
+      log_fail "help takes no arguments"
+      exit 1
+    fi
+    usage
+    exit 0
+    ;;
+  --help|-h)
+    # Alias for help (not a separate command)
+    usage
+    exit 0
+    ;;
   run)
+    if [[ $# -gt 1 ]]; then
+      log_fail "Usage: netconfd run [inventory-file]"
+      exit 1
+    fi
+    if [[ $# -eq 1 ]]; then
+      INVENTORY_FILE="$1"
+    fi
     do_backup
     exit $?
     ;;
   daemon)
+    if [[ $# -gt 0 ]]; then
+      log_fail "Usage: netconfd daemon"
+      exit 1
+    fi
     daemon_loop
     ;;
   start)
+    if [[ $# -gt 0 ]]; then
+      log_fail "Usage: netconfd start"
+      exit 1
+    fi
     start_daemon
     ;;
   stop)
+    if [[ $# -gt 0 ]]; then
+      log_fail "Usage: netconfd stop"
+      exit 1
+    fi
     stop_daemon
     ;;
   restart)
+    if [[ $# -gt 0 ]]; then
+      log_fail "Usage: netconfd restart"
+      exit 1
+    fi
     stop_daemon
     sleep 1
     start_daemon
     ;;
   status)
+    if [[ $# -gt 0 ]]; then
+      log_fail "Usage: netconfd status"
+      exit 1
+    fi
     status_daemon
+    ;;
+  inventory)
+    if [[ $# -gt 1 ]]; then
+      log_fail "Usage: netconfd inventory [inventory-file]"
+      exit 1
+    fi
+    if [[ $# -eq 1 ]]; then
+      show_inventory "$1"
+    else
+      show_inventory
+    fi
+    ;;
+  --inventory)
+    log_fail "Removed: --inventory is now a command, not a flag."
+    log_info "Use: netconfd inventory [file]  (to list)"
+    log_info "Use: netconfd run [file]        (to run with another inventory file)"
+    exit 1
+    ;;
+  --dry-run)
+    log_fail "Removed: --dry-run no longer exists."
+    log_info "Use: netconfd inventory  (to check inventory)"
+    exit 1
+    ;;
+  --sanitize-file)
+    log_fail "Removed: --sanitize-file no longer exists."
+    log_info "Sanitize now always runs inside: netconfd run"
+    exit 1
+    ;;
+  --no-sanitize)
+    log_fail "Removed: --no-sanitize no longer exists."
+    log_info "Control it in .env: SANITIZE_PASSWORDS=true/false"
+    exit 1
+    ;;
+  --backup-dir|--interval)
+    log_fail "Removed: $COMMAND no longer exists."
+    log_info "Control it in .env: BACKUP_DIR / BACKUP_INTERVAL"
+    exit 1
+    ;;
+  *)
+    log_fail "Unknown command: $COMMAND"
+    usage
+    exit 1
     ;;
 esac
