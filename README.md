@@ -8,6 +8,9 @@ Inventory from CSV, credentials from `.env`. Passwords inside the saved config a
 ## First Setup
 
 ```bash
+sudo apt install sshpass
+# [WARN] sshpass not found - password auth may fail. Install: apt install sshpass
+
 sudo bash install.sh
 # edit /opt/netconfd/.env and /opt/netconfd/inventory.csv
 
