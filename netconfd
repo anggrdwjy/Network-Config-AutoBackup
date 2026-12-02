@@ -551,9 +551,9 @@ show_inventory() {
     return 1
   fi
   echo "Inventory: $file"
-  echo "--------------------------------------------------"
+  echo "-------------------------------------------------------"
   printf "%-20s %-16s %-12s %-6s\n" "hostname" "ip" "type" "port"
-  echo "--------------------------------------------------"
+  echo "-------------------------------------------------------"
   local hostname ip type port_extra total=0
   while IFS=, read -r hostname ip type port_extra || [[ -n "$hostname" ]]; do
     hostname="$(echo "$hostname" | xargs 2>/dev/null || echo "$hostname")"
@@ -569,7 +569,7 @@ show_inventory() {
     printf "%-20s %-16s %-12s %-6s\n" "$hostname" "$ip" "$type" "$port_extra"
     total=$((total+1))
   done < "$file"
-  echo "--------------------------------------------------"
+  echo "-------------------------------------------------------"
   log_info "Total: $total device(s)"
 }
 
