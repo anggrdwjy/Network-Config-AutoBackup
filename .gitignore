@@ -1,6 +1,0 @@
-.env
-backups/
-logs/
-netconfd.pid
-*.cfg
-*.FAILED.txt
