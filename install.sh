@@ -1,11 +1,5 @@
 #!/usr/bin/env bash
-# install.sh - Install netconfd as a global app (no ./ needed)
-# Run once:
-#   sudo bash install.sh
-# After that, from any directory:
-#   netconfd status
-#   netconfd start
-#   netconfd run
+
 set -e
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="/opt/netconfd"
@@ -27,7 +21,7 @@ if [[ -f "$SRC_DIR/.env.example" ]]; then
 fi
 if [[ ! -f "$INSTALL_DIR/.env" && -f "$INSTALL_DIR/.env.example" ]]; then
   cp "$INSTALL_DIR/.env.example" "$INSTALL_DIR/.env"
-  echo "[INFO] .env created from .env.example - edit it first: $INSTALL_DIR/.env"
+  echo "[INFO] .env created from .env.example - edit first: $INSTALL_DIR/.env"
 else
   echo "[INFO] .env already exists, not overwritten: $INSTALL_DIR/.env"
 fi
@@ -47,9 +41,6 @@ if [[ -f "$SRC_DIR/netconfd.service" ]]; then
   fi
 fi
 echo ""
-echo "[SUCCESS] netconfd installed."
-echo "[INFO] Check     : netconfd status"
-echo "[INFO] Test     : netconfd --dry-run"
-echo "[INFO] Daemon   : netconfd start"
-echo "[INFO] Config   : $INSTALL_DIR/.env"
-echo "[INFO] Inventory: $INSTALL_DIR/inventory.csv"
+echo "Done."
+echo "Edit: ${INSTALL_DIR}/.env and ${INSTALL_DIR}/inventory.csv"
+echo ""
