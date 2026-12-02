@@ -1,20 +1,4 @@
 #!/usr/bin/env bash
-# netconfd - Network Config Backup CLI + Daemon
-# Backup running-config from Cisco, Juniper, Aruba, Huawei, MikroTik, Fortinet.
-# netconfd is the CLI. "netconfd run" runs one backup cycle.
-# Passwords inside backup output are masked before the file is saved (SANITIZE_PASSWORDS=true).
-#
-# Usage:
-#   netconfd run               # run one backup cycle, then exit
-#   netconfd daemon            # loop forever in foreground (for systemd)
-#   netconfd start             # daemon in background (nohup)
-#   netconfd stop              # stop daemon
-#   netconfd restart           # stop + start
-#   netconfd status            # daemon status (5 lines)
-#   netconfd help              # show this help
-#   netconfd inventory         # list devices in inventory.csv
-#   netconfd inventory custom.csv  # list devices in another inventory file
-#   netconfd run custom.csv   # run one backup using another inventory file
 
 set -o pipefail
 
@@ -135,7 +119,8 @@ Examples:
   netconfd run custom.csv
   netconfd inventory
   netconfd inventory custom.csv
-  netconfd start && netconfd status
+  netconfd start
+  netconfd status
   netconfd restart
   BACKUP_INTERVAL=3600 netconfd daemon
 EOF
