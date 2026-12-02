@@ -31,18 +31,14 @@ sudo systemctl restart netconfd
 ## CLI
 
 ```bash
-netconfd run              # backup once (default if no command)
-netconfd daemon           # loop forever in foreground (for systemd)
-netconfd start            # daemon in background
-netconfd stop
-netconfd restart
-netconfd status
-netconfd --dry-run        # inventory + port check only
-netconfd --no-sanitize    # one run without sanitize (raw config)
-netconfd --sanitize-file <file>  # test sanitize on one file, no SSH
-netconfd --inventory custom.csv --backup-dir /data/backups run
-netconfd --interval 3600 daemon
-netconfd --help
+netconfd run                  # run one backup cycle, then exit
+netconfd daemon               # loop forever in foreground (for systemd)
+netconfd start                # daemon in background (nohup)
+netconfd stop                 # stop daemon
+netconfd restart              # stop + start
+netconfd status               # daemon status
+netconfd help                 # show help
+netconfd inventory            # list devices in inventory.csv
 ```
 
 ## Structure Data
