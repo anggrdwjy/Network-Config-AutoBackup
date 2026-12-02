@@ -1,4 +1,4 @@
-## netconfd — Network Config Backup Daemon
+## netconfd — Network Config Backup 
 
 Backup `running-config` from Cisco, Juniper, Aruba, Huawei, MikroTik, Fortinet.
 Runs once, or continuously as a daemon (background / systemd).
