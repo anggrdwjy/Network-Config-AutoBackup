@@ -45,7 +45,7 @@ netconfd --help
 ## Structure Data
 
 ```
-/opt/netconfd/                  # netconfd HOME, all config & output live here
+/opt/netconfd/                 # netconfd HOME, all config & output live here
 ├── netconfd                   # main application file
 ├── .env                       # active config (created from .env.example)
 ├── .env.example               # template, for reference
