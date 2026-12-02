@@ -5,7 +5,7 @@ Runs once, or continuously as a daemon (background / systemd).
 
 Inventory from CSV, credentials from `.env`. Passwords inside the saved config are sanitized **before** the file is written.
 
-## Full Install netconfd
+## First Setup
 
 ```bash
 sudo bash install.sh
