@@ -1,0 +1,23 @@
+[Unit]
+Description=netconfd - Network Config Backup Daemon
+Documentation=https://github.com/your-org/netconfd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust WorkingDirectory to your install location
+WorkingDirectory=/opt/netconfd
+ExecStart=/usr/local/bin/netconfd daemon
+ExecStop=/usr/local/bin/netconfd stop
+Restart=always
+RestartSec=10
+# Run as a user that has access to the SSH key / .env
+# User=root
+# Group=root
+EnvironmentFile=-/opt/netconfd/.env
+StandardOutput=append:/opt/netconfd/logs/netconfd.log
+StandardError=append:/opt/netconfd/logs/netconfd.log
+
+[Install]
+WantedBy=multi-user.target

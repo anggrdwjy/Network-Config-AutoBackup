@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+# netconfd - Network Config Backup Daemon
+# Backup running-config from Cisco, Juniper, Aruba, Huawei, MikroTik, Fortinet.
+# Run once, or continuously as a daemon (systemd / start).
+# Passwords inside the backup are sanitized before the file is written (SANITIZE_PASSWORDS=true).
+#
+# Usage:
+#   netconfd run              # 1x backup, then exit
+#   netconfd daemon           # loop forever in foreground (for systemd)
+#   netconfd start            # daemon in background (nohup)
+#   netconfd stop             # stop daemon
+#   netconfd restart          # stop + start
+#   netconfd status           # check if daemon is running
+#   netconfd --dry-run        # check inventory + port only
+#   netconfd --sanitize-file <file>  # test sanitize without SSH
+
+set -o pipefail
+
+# --- Resolve script dir (follow symlink) ---
+# Install layout: /usr/local/bin/netconfd -> /opt/netconfd/netconfd
+_SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+if [[ "$_SCRIPT_SOURCE" != */* ]]; then
+  _SCRIPT_SOURCE="$(command -v "$_SCRIPT_SOURCE" || echo "$_SCRIPT_SOURCE")"
+fi
+if command -v readlink >/dev/null 2>&1; then
+  _SCRIPT_RESOLVED="$(readlink -f "$_SCRIPT_SOURCE" 2>/dev/null || echo "$_SCRIPT_SOURCE")"
+else
+  _SCRIPT_RESOLVED="$_SCRIPT_SOURCE"
+fi
+SCRIPT_DIR="$(cd "$(dirname "$_SCRIPT_RESOLVED")" && pwd)"
+if [[ -n "${NETCONFD_DIR:-}" ]]; then
+  SCRIPT_DIR="$NETCONFD_DIR"
+fi
+cd "$SCRIPT_DIR" || exit 1
+
+# --- Load .env if exists ---
+if [[ -f "$SCRIPT_DIR/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/.env"
+  set +a
+else
+  echo "[WARN] .env not found in $SCRIPT_DIR - using env / defaults. Copy $SCRIPT_DIR/.env.example to $SCRIPT_DIR/.env"
+fi
+
+# --- Config (overridable via .env) ---
+INVENTORY_FILE="${INVENTORY_FILE:-inventory.csv}"
+BACKUP_DIR="${BACKUP_DIR:-backups}"
+LOG_DIR="${LOG_DIR:-logs}"
+PID_FILE="${PID_FILE:-netconfd.pid}"
+SSH_USER="${SSH_USER:-admin}"
+SSH_PASS="${SSH_PASS:-}"
+SSH_PORT="${SSH_PORT:-22}"
+SSH_KEY_FILE="${SSH_KEY_FILE:-}"
+SSH_TIMEOUT="${SSH_TIMEOUT:-60}"
+MAX_RETRIES="${MAX_RETRIES:-1}"
+BACKUP_INTERVAL="${BACKUP_INTERVAL:-86400}"
+RETENTION_DAYS="${RETENTION_DAYS:-30}"
+SANITIZE_PASSWORDS="${SANITIZE_PASSWORDS:-true}"
+SANITIZE_MODE="${SANITIZE_MODE:-mask}"
+DRY_RUN=false
+NO_SANITIZE=false
+
+# LOG_FILE is set per-run inside do_backup()
+LOG_FILE=""
+
+# --- Colors (disabled when output is not a TTY / in log file) ---
+if [[ -t 1 ]]; then
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[1;33m'
+  CYAN='\033[0;36m'
+  NC='\033[0m'
+else
+  RED='' GREEN='' YELLOW='' CYAN='' NC=''
+fi
+
+# --- Logging: to stdout + to LOG_FILE when a run is active ---
+_log() {
+  local color="$1"; shift
+  local label="$1"; shift
+  local msg="$*"
+  echo -e "${color}[${label}]${NC} $msg"
+  if [[ -n "$LOG_FILE" ]]; then
+    echo "[${label}] $msg" >> "$LOG_FILE" 2>/dev/null || true
+  fi
+}
+log_running() { _log "$CYAN" "RUNNING" "$*"; }
+log_success() { _log "$GREEN" "SUCCESS" "$*"; }
+log_fail()    { _log "$RED" "FAIL" "$*"; }
+log_warn()    { _log "$YELLOW" "WARN" "$*"; }
+log_info()    { _log "" "INFO" "$*"; }
+
+usage() {
+  cat <<EOF
+netconfd - Network Config Backup Daemon
+
+Usage:
+  netconfd [command] [options]
+
+Commands:
+  run                  Backup once, then exit (default if no command)
+  daemon               Loop backup forever in foreground (for systemd)
+  start                Start daemon in background (nohup)
+  stop                 Stop daemon
+  restart              Stop + start
+  status               Check daemon status
+  --dry-run            Check inventory + SSH reachability only, no backup
+  --sanitize-file FILE Test sanitize on 1 file without SSH
+  --no-sanitize        1x run without sanitize (raw config, passwords visible)
+  --help               Show this help
+
+.env variables:
+  SSH_USER, SSH_PASS, SSH_PORT, SSH_KEY_FILE, SSH_TIMEOUT, MAX_RETRIES
+  INVENTORY_FILE, BACKUP_DIR, LOG_DIR, PID_FILE
+  BACKUP_INTERVAL (detik, default 86400 = 24 jam)
+  RETENTION_DAYS (default 30, 0 = tidak hapus backup lama)
+  SANITIZE_PASSWORDS (true/false), SANITIZE_MODE (mask/remove)
+
+Inventory CSV format (header required):
+  hostname,ip,type,port
+  r1-jakarta,192.168.1.1,cisco,
+  sw-core-01,192.168.1.2,huawei,2222
+
+Supported type (case-insensitive):
+  cisco, ios, ios-xr, juniper, junos, aruba, aruba_cx,
+  huawei, vrp, mikrotik, routeros, fortinet, fortigate
+
+Examples:
+  netconfd run
+  netconfd start && netconfd status
+  BACKUP_INTERVAL=3600 netconfd daemon
+  netconfd --sanitize-file backups/20261202_143000/cisco-r1_192.168.1.1.cfg
+EOF
+}
+
+# --- Normalize type -> canonical vendor ---
+normalize_type() {
+  local t
+  t="$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' | tr '_' '-')"
+  case "$t" in
+    cisco|cisco-ios|ios|ios-xr|iosxr|cisco-ios-xr) echo "cisco" ;;
+    juniper|junos|jun-os) echo "juniper" ;;
+    aruba|aruba-cx|arubaos|aruba-os|aruba-cx-os|cx) echo "aruba" ;;
+    huawei|vrp|huawei-vrp) echo "huawei" ;;
+    mikrotik|routeros|ros|mikrotik-routeros) echo "mikrotik" ;;
+    fortinet|fortigate|forti|fortios) echo "fortinet" ;;
+    *) echo "$t" ;;
+  esac
+}
+
+# --- Get backup command per vendor ---
+get_command() {
+  local vendor="$1"
+  case "$vendor" in
+    cisco)    echo "show running-config" ;;
+    juniper)  echo "show configuration | display set | no-more" ;;
+    aruba)    echo "show running-config" ;;
+    huawei)   echo "display current-configuration" ;;
+    mikrotik) echo "/export compact" ;;
+    fortinet) echo "show full-configuration" ;;
+    *)        echo "" ;;
+  esac
+}
+
+# --- Sanitize: mask password/secret inside backup file ---
+# mode: mask (default) = value replaced with ***REDACTED***, config structure stays readable
+#       remove        = lines containing a secret are deleted entirely
+sanitize_file() {
+  local file="$1"
+  local mode="${2:-$SANITIZE_MODE}"
+  [[ ! -f "$file" ]] && return 1
+
+  if [[ "$mode" == "remove" ]]; then
+    # Delete lines containing a secret. Patterns are intentionally specific so
+    # normal config lines are not deleted.
+    local tmp
+    tmp="$(mktemp)"
+    grep -v -i -E \
+      -e 'enable[[:space:]]+(secret|password)' \
+      -e 'username[[:space:]]+\S+.*(password|secret)' \
+      -e 'snmp-server[[:space:]]+community' \
+      -e 'key-string' \
+      -e '(tacacs-server|radius-server)[[:space:]]+key' \
+      -e 'crypto[[:space:]]+isakmp[[:space:]]+key' \
+      -e 'encrypted-password' \
+      -e 'plain-text-password' \
+      -e 'pre-shared-key' \
+      -e 'local-user.*password[[:space:]]+cipher' \
+      -e 'super[[:space:]]+password' \
+      -e 'snmp-agent[[:space:]]+community' \
+      -e 'snmp-agent[[:space:]]+usm-user.*(authkey|privkey)' \
+      -e '(password|secret|wpa-pre-shared-key|psk)=' \
+      -e 'set[[:space:]]+(password|passwd|private-key|psksecret|community)' \
+      -e 'BEGIN (PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)' \
+      "$file" > "$tmp" || true
+    # PEM: in remove mode, the BEGIN line was already removed above,
+    # but the base64 content in the middle is still there. Also remove base64 lines between
+    # BEGIN/END with perl.
+    perl -0777 -i -pe 's/-----BEGIN (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)-----.*?-----END (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)-----//gs' "$tmp"
+    mv "$tmp" "$file"
+    return 0
+  fi
+
+  # --- mode mask ---
+  # 1) PEM / certificate blocks (multiline)
+  perl -0777 -i -pe 's/(-----BEGIN (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)-----).*?(-----END (?:PRIVATE KEY|RSA PRIVATE KEY|EC PRIVATE KEY|CERTIFICATE)-----)/$1\n***REDACTED***\n$2/gs' "$file"
+
+  # 2) Per-line secrets
+  perl -i -pe '
+    s/(enable\s+(?:secret|password)(?:\s+\d+)?\s+)\S+/$1***REDACTED***/gi;
+    s/(username\s+\S+.*? (?:password|secret)(?:\s+\d+)?\s+)\S+/$1***REDACTED***/gi;
+    s/(snmp-server\s+community\s+)\S+/$1***REDACTED***/gi;
+    s/(key-string\s+)\S+/$1***REDACTED***/gi;
+    s/((?:tacacs-server|radius-server)\s+key\s+)\S+/$1***REDACTED***/gi;
+    s/(crypto\s+isakmp\s+key\s+)\S+/$1***REDACTED***/gi;
+    s/(encrypted-password\s+)"[^"]*"/$1"***REDACTED***"/gi;
+    s/(encrypted-password\s+)\S+/$1***REDACTED***/gi;
+    s/(plain-text-password\s+)"[^"]*"/$1"***REDACTED***"/gi;
+    s/(plain-text-password\s+)\S+/$1***REDACTED***/gi;
+    s/(pre-shared-key\s+)"[^"]*"/$1"***REDACTED***"/gi;
+    s/(pre-shared-key\s+)\S+/$1***REDACTED***/gi;
+    s/(local-user\s+\S+.*?password\s+cipher\s+)\S+/$1***REDACTED***/gi;
+    s/(super\s+password\s+cipher\s+)\S+/$1***REDACTED***/gi;
+    s/(snmp-agent\s+community\s+(?:read|write)?\s*)\S+/$1***REDACTED***/gi;
+    s/(snmp-agent\s+usm-user\s+\S+.*? (?:authkey|privkey)\s+cipher\s+)\S+/$1***REDACTED***/gi;
+    s/((?:password|secret|wpa-pre-shared-key|psk)=)[^\s"]+/$1***REDACTED***/gi;
+    s/(set\s+(?:password|passwd|private-key|psksecret|community)\s+)\S+/$1***REDACTED***/gi;
+  ' "$file"
+}
+
+# --- Run SSH command, save to file ---
+run_ssh() {
+  local ip="$1" port="$2" cmd="$3" outfile="$4"
+  local tmp_err
+  tmp_err="$(mktemp)"
+  local rc=0
+
+  if [[ "$USE_KEY" == true ]]; then
+    timeout "$SSH_TIMEOUT" ssh -i "$SSH_KEY_FILE" \
+      -p "$port" \
+      -o StrictHostKeyChecking=no \
+      -o UserKnownHostsFile=/dev/null \
+      -o ConnectTimeout=15 \
+      -o BatchMode=yes \
+      -o LogLevel=ERROR \
+      "${SSH_USER}@${ip}" "$cmd" > "$outfile" 2> "$tmp_err" || rc=$?
+  else
+    if command -v sshpass >/dev/null 2>&1 && [[ -n "$SSH_PASS" ]]; then
+      timeout "$SSH_TIMEOUT" sshpass -p "$SSH_PASS" ssh \
+        -p "$port" \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=15 \
+        -o PreferredAuthentications=password \
+        -o PubkeyAuthentication=no \
+        -o LogLevel=ERROR \
+        "${SSH_USER}@${ip}" "$cmd" > "$outfile" 2> "$tmp_err" || rc=$?
+    else
+      timeout "$SSH_TIMEOUT" ssh \
+        -p "$port" \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=15 \
+        -o LogLevel=ERROR \
+        "${SSH_USER}@${ip}" "$cmd" > "$outfile" 2> "$tmp_err" || rc=$?
+    fi
+  fi
+
+  # Normalize line endings (Windows / device \r)
+  if [[ -f "$outfile" ]]; then
+    sed -i 's/\r$//' "$outfile" 2>/dev/null || true
+  fi
+
+  if [[ $rc -ne 0 ]]; then
+    head -n 3 "$tmp_err" 2>/dev/null || true
+  fi
+  rm -f "$tmp_err"
+  return $rc
+}
+
+# --- Cleanup old backups ---
+cleanup_old_backups() {
+  if [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] && [[ "$RETENTION_DAYS" -gt 0 ]]; then
+    find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -mtime +"$RETENTION_DAYS" -exec rm -rf {} + 2>/dev/null || true
+    log_info "Retention: backups older than ${RETENTION_DAYS} days deleted"
+  fi
+}
+
+# --- One backup cycle (used by run once & daemon loop) ---
+do_backup() {
+  if [[ ! -f "$INVENTORY_FILE" ]]; then
+    log_fail "Inventory file not found: $INVENTORY_FILE"
+    return 1
+  fi
+
+  if ! command -v ssh >/dev/null 2>&1; then
+    log_fail "ssh not found. Install openssh-client."
+    return 1
+  fi
+
+  USE_KEY=false
+  if [[ -n "$SSH_KEY_FILE" && -f "$SSH_KEY_FILE" ]]; then
+    USE_KEY=true
+    log_info "Auth mode: SSH key ($SSH_KEY_FILE)"
+  else
+    if [[ -z "$SSH_PASS" ]]; then
+      log_warn "SSH_PASS empty and no valid SSH_KEY_FILE - will try key auth / ssh-agent"
+    fi
+    if ! command -v sshpass >/dev/null 2>&1 && [[ -n "$SSH_PASS" ]]; then
+      log_warn "sshpass not found - password auth may fail. Install: apt install sshpass"
+    fi
+    log_info "Auth mode: password (sshpass) / agent"
+  fi
+
+  local TIMESTAMP RUN_DIR SUMMARY_FILE
+  TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
+  RUN_DIR="$BACKUP_DIR/$TIMESTAMP"
+  mkdir -p "$RUN_DIR"
+  mkdir -p "$LOG_DIR"
+
+  SUMMARY_FILE="$RUN_DIR/summary.csv"
+  echo "hostname,ip,type,status,file,bytes,error" > "$SUMMARY_FILE"
+  LOG_FILE="$RUN_DIR/backup.log"
+
+  log_info "Inventory : $INVENTORY_FILE"
+  log_info "Backup dir: $RUN_DIR"
+  log_info "SSH user  : $SSH_USER / port $SSH_PORT / timeout ${SSH_TIMEOUT}s"
+  log_info "Sanitize  : $SANITIZE_PASSWORDS (mode=$SANITIZE_MODE)"
+  log_info "Started   : $(date '+%Y-%m-%d %H:%M:%S')"
+
+  local TOTAL=0 OK=0 FAIL=0
+  local hostname ip type port_extra vendor cmd dev_port outfile
+
+  while IFS=, read -r hostname ip type port_extra || [[ -n "$hostname" ]]; do
+    hostname="$(echo "$hostname" | xargs 2>/dev/null || echo "$hostname")"
+    ip="$(echo "$ip" | xargs 2>/dev/null || echo "$ip")"
+    type="$(echo "$type" | xargs 2>/dev/null || echo "$type")"
+    port_extra="$(echo "$port_extra" | xargs 2>/dev/null || echo "$port_extra")"
+
+    if [[ -z "$hostname" || "$hostname" == "hostname" || "$hostname" == \#* ]]; then
+      continue
+    fi
+    if [[ -z "$ip" || -z "$type" ]]; then
+      log_fail "Skipping invalid row: hostname=$hostname ip=$ip type=$type"
+      continue
+    fi
+
+    TOTAL=$((TOTAL+1))
+    vendor="$(normalize_type "$type")"
+    cmd="$(get_command "$vendor")"
+
+    if [[ -z "$cmd" ]]; then
+      log_fail "[$hostname] Unknown type: $type (supported: cisco, juniper, aruba, huawei, mikrotik, fortinet)"
+      FAIL=$((FAIL+1))
+      echo "$hostname,$ip,$type,FAIL,,0,unknown-type" >> "$SUMMARY_FILE"
+      continue
+    fi
+
+    dev_port="$SSH_PORT"
+    if [[ -n "$port_extra" ]]; then
+      dev_port="$port_extra"
+    fi
+
+    outfile="$RUN_DIR/${hostname}_${ip}.cfg"
+    log_running "[$hostname] $ip ($vendor) -> $outfile | cmd: $cmd"
+
+    if [[ "$DRY_RUN" == true ]]; then
+      if timeout 5 bash -c "cat < /dev/null > /dev/tcp/$ip/$dev_port" 2>/dev/null; then
+        log_success "[$hostname] DRY-RUN OK - port $dev_port reachable"
+        OK=$((OK+1))
+        echo "$hostname,$ip,$vendor,DRY-RUN-OK,,0," >> "$SUMMARY_FILE"
+      else
+        log_fail "[$hostname] DRY-RUN FAIL - port $dev_port not reachable"
+        FAIL=$((FAIL+1))
+        echo "$hostname,$ip,$vendor,FAIL,,0,port-unreachable" >> "$SUMMARY_FILE"
+      fi
+      continue
+    fi
+
+    local attempt=0 success=false err_msg="" rc=0
+    while [[ $attempt -le $MAX_RETRIES ]]; do
+      if [[ $attempt -gt 0 ]]; then
+        log_warn "[$hostname] Retry $attempt/$MAX_RETRIES..."
+        sleep 2
+      fi
+      err_msg="$(run_ssh "$ip" "$dev_port" "$cmd" "$outfile")"
+      rc=$?
+
+      if [[ $rc -eq 0 && -s "$outfile" ]]; then
+        if grep -qiE "permission denied|authentication failed|invalid input|unknown command|% .*error" "$outfile" && [[ $(wc -l < "$outfile") -lt 5 ]]; then
+          err_msg="device returned error output"
+          rc=1
+        else
+          success=true
+          break
+        fi
+      else
+        if [[ -s "$outfile" ]]; then
+          err_msg="$(head -n 1 "$outfile")"
+        fi
+        if [[ -z "$err_msg" ]]; then
+          err_msg="ssh failed rc=$rc / empty output"
+        fi
+      fi
+      attempt=$((attempt+1))
+    done
+
+    if [[ "$success" == true ]]; then
+      # Sanitize BEFORE file is considered done — saved file is already clean
+      if [[ "$SANITIZE_PASSWORDS" == "true" && "$NO_SANITIZE" != true ]]; then
+        sanitize_file "$outfile" "$SANITIZE_MODE"
+        log_info "[$hostname] Sanitized (mode=$SANITIZE_MODE)"
+      fi
+      local bytes lines
+      bytes=$(wc -c < "$outfile" | xargs)
+      lines=$(wc -l < "$outfile" | xargs)
+      log_success "[$hostname] SUCCESS - $bytes bytes, $lines lines"
+      OK=$((OK+1))
+      echo "$hostname,$ip,$vendor,SUCCESS,${hostname}_${ip}.cfg,$bytes," >> "$SUMMARY_FILE"
+    else
+      log_fail "[$hostname] FAIL - $err_msg"
+      FAIL=$((FAIL+1))
+      if [[ ! -s "$outfile" ]]; then
+        rm -f "$outfile"
+        echo "$hostname,$ip,$vendor,FAIL,,0,$err_msg" >> "$SUMMARY_FILE"
+      else
+        mv "$outfile" "$RUN_DIR/${hostname}_${ip}.FAILED.txt"
+        echo "$hostname,$ip,$vendor,FAIL,${hostname}_${ip}.FAILED.txt,0,$err_msg" >> "$SUMMARY_FILE"
+      fi
+    fi
+  done < "$INVENTORY_FILE"
+
+  echo "--------------------------------------------------"
+  log_info "Finished : $(date '+%Y-%m-%d %H:%M:%S')"
+  log_info "Total    : $TOTAL | SUCCESS: $OK | FAIL: $FAIL"
+  log_info "Summary  : $SUMMARY_FILE"
+  log_info "Log      : $LOG_FILE"
+  echo "--------------------------------------------------"
+
+  cleanup_old_backups
+
+  # Reset LOG_FILE so the next daemon log does not stick to the old run
+  LOG_FILE=""
+
+  if [[ $FAIL -gt 0 ]]; then
+    return 2
+  fi
+  return 0
+}
+
+# --- Daemon helpers ---
+is_running() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || echo "")"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+daemon_loop() {
+  echo $$ > "$PID_FILE"
+  trap 'log_info "netconfd received stop signal, exiting..."; rm -f "$PID_FILE"; exit 0' SIGTERM SIGINT
+  trap 'log_info "netconfd received SIGHUP, reloading .env..."; set -a; source "$SCRIPT_DIR/.env" 2>/dev/null || true; set +a' SIGHUP
+
+  log_info "netconfd daemon started (PID $$) - interval ${BACKUP_INTERVAL}s"
+  log_info "Inventory: $INVENTORY_FILE | Backup dir: $BACKUP_DIR | Retention: ${RETENTION_DAYS} days"
+
+  while true; do
+    do_backup || true
+    log_info "Next backup in ${BACKUP_INTERVAL}s ($(date -d "@$(( $(date +%s) + BACKUP_INTERVAL ))" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "in ${BACKUP_INTERVAL}s"))"
+    # Sleep that can be interrupted by SIGTERM/SIGINT
+    sleep "$BACKUP_INTERVAL" & wait $! || true
+  done
+}
+
+start_daemon() {
+  if is_running; then
+    log_info "netconfd already running (PID $(cat "$PID_FILE"))"
+    return 0
+  fi
+  mkdir -p "$LOG_DIR"
+  log_info "Starting netconfd daemon in background..."
+  # nohup + redirect so it keeps running after the terminal is closed
+  nohup "$SCRIPT_DIR/netconfd" daemon >> "$LOG_DIR/netconfd.log" 2>&1 &
+  local new_pid=$!
+  # daemon_loop will overwrite PID_FILE with its own PID, wait a moment
+  sleep 1
+  if is_running; then
+    log_success "netconfd started (PID $(cat "$PID_FILE")) - log: $LOG_DIR/netconfd.log"
+  else
+    log_success "netconfd started (launcher PID $new_pid) - log: $LOG_DIR/netconfd.log"
+  fi
+}
+
+stop_daemon() {
+  if ! is_running; then
+    log_info "netconfd is not running"
+    rm -f "$PID_FILE"
+    return 0
+  fi
+  local pid
+  pid="$(cat "$PID_FILE")"
+  log_info "Stopping netconfd (PID $pid)..."
+  kill "$pid" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    log_warn "Force killing netconfd (PID $pid)"
+    kill -9 "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"
+  log_success "netconfd stopped"
+}
+
+status_daemon() {
+  if is_running; then
+    log_success "netconfd is RUNNING (PID $(cat "$PID_FILE"))"
+    log_info "Log: $LOG_DIR/netconfd.log"
+    log_info "Interval: ${BACKUP_INTERVAL}s | Inventory: $INVENTORY_FILE"
+    return 0
+  else
+    log_info "netconfd is STOPPED"
+    return 1
+  fi
+}
+
+# --- Parse args ---
+COMMAND="run"
+SANITIZE_FILE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    run|once) COMMAND="run"; shift ;;
+    daemon|foreground) COMMAND="daemon"; shift ;;
+    start) COMMAND="start"; shift ;;
+    stop) COMMAND="stop"; shift ;;
+    restart) COMMAND="restart"; shift ;;
+    status) COMMAND="status"; shift ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    --no-sanitize) NO_SANITIZE=true; shift ;;
+    --sanitize-file) SANITIZE_FILE="$2"; shift 2 ;;
+    --inventory) INVENTORY_FILE="$2"; shift 2 ;;
+    --backup-dir) BACKUP_DIR="$2"; shift 2 ;;
+    --interval) BACKUP_INTERVAL="$2"; shift 2 ;;
+    --help|-h) usage; exit 0 ;;
+    *) log_fail "Unknown option: $1"; usage; exit 1 ;;
+  esac
+done
+
+# --sanitize-file: standalone mode, without SSH
+if [[ -n "$SANITIZE_FILE" ]]; then
+  if [[ ! -f "$SANITIZE_FILE" ]]; then
+    log_fail "File not found: $SANITIZE_FILE"
+    exit 1
+  fi
+  sanitize_file "$SANITIZE_FILE" "$SANITIZE_MODE"
+  log_success "Sanitized: $SANITIZE_FILE (mode=$SANITIZE_MODE)"
+  exit 0
+fi
+
+case "$COMMAND" in
+  run)
+    do_backup
+    exit $?
+    ;;
+  daemon)
+    daemon_loop
+    ;;
+  start)
+    start_daemon
+    ;;
+  stop)
+    stop_daemon
+    ;;
+  restart)
+    stop_daemon
+    sleep 1
+    start_daemon
+    ;;
+  status)
+    status_daemon
+    ;;
+esac
