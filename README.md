@@ -1,7 +1,7 @@
 ## netconfd — Network Config Backup 
 
 Backup `running-config` from Cisco, Juniper, Aruba, Huawei, MikroTik, Fortinet.
-Runs once, or continuously as a daemon (background / systemd).
+Runs once, or continuously as a daemon (background / systemd). Recommended create new VM for backup configuration all system.
 
 Inventory from CSV, credentials from `.env`. Passwords inside the saved config are sanitized **before** the file is written.
 
@@ -107,7 +107,7 @@ logs/netconfd.log
 
 `summary.csv`: `hostname,ip,type,status,file,bytes,error`
 
-Old backups are auto-deleted after `RETENTION_DAYS` (default `30`). Set `RETENTION_DAYS=0` to keep everything.
+Old backups are auto-deleted after `RETENTION_DAYS` (default `30`). Set `RETENTION_DAYS=0` to keep everything. Recommended manual backup to path new directory .
 
 ## .env
 
