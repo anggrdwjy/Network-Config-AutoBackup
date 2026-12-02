@@ -42,6 +42,21 @@ netconfd --interval 3600 daemon
 netconfd --help
 ```
 
+## Structure Data
+
+```
+/opt/netconfd/                  # netconfd HOME, all config & output live here
+├── netconfd                   # main application file
+├── .env                       # active config (created from .env.example)
+├── .env.example               # template, for reference
+├── inventory.csv              # active device list
+├── backups/                   # backup output, created automatically
+├── logs/                      # daemon log, created automatically
+└── netconfd.pid               # daemon PID, created on start, removed on stop
+
+/usr/local/bin/netconfd        # symlink -> /opt/netconfd/netconfd
+/etc/systemd/system/netconfd.service
+```
 ## Inventory CSV
 
 ```csv
